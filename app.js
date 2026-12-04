@@ -4,9 +4,13 @@
 "use strict";
 
 /* ───────────────────── 유틸 ───────────────────── */
-const APP_VERSION = "v39";  // 화면에 표시 — 폰이 최신 코드인지 눈으로 확인용
+const APP_VERSION = "v40";  // 화면에 표시 — 폰이 최신 코드인지 눈으로 확인용
 const CROSSFADE_MS = 800;   // 곡 전환 시 교차 페이드 길이(데스크톱과 동일)
 const FADE_STEP_MS = 40;    // 페이드 갱신 간격
+// 사람이 넘길 때(⏭⏮·곡 누름)의 페이드. 예전엔 곡 끝 자동 넘김과 같은 0.8초 교차라, 넘긴 뒤에도
+// 앞 곡이 0.8초 더 들렸고(연타하면 계속 '앞 곡이 튼다'), 새 곡이 받는 중이면 앞 곡만 남았다.
+// 툭 끊기는 소리만 없앨 만큼 짧게 내린다.
+const MANUAL_FADE_MS = 160;
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const LS = {
@@ -991,12 +995,14 @@ function clearFade() { if (fadeTimer) { clearInterval(fadeTimer); fadeTimer = nu
 
 // 새 곡을 재생한다. crossfade=true이고 현재 곡이 재생 중이면 대기 요소에 새 곡을
 // 올려 볼륨을 교차시키고, 끝나면 역할을 바꾼다. iOS(볼륨 읽기전용) 등에서는 즉시 전환.
-function startPlayback(url, crossfade) {
-  clearFade();
-  const canCross = crossfade && crossfadeOK && !audio.paused && audio.currentTime > 0
+function startPlayback(url, fadeMs) {
+  // ‼ 페이드 도중에 또 넘기면(연타) 물러나던 요소가 그 볼륨 그대로 계속 울렸다 — 먼저 멈춘다.
+  if (fadeTimer) { clearFade(); try { spare.pause(); spare.volume = 1; } catch (_) {} }
+  const canCross = fadeMs > 0 && crossfadeOK && !audio.paused && audio.currentTime > 0
     && audio.src && audio.src !== url;
   if (canCross) {
     const outgoing = audio, incoming = spare;
+    const v0 = outgoing.volume;   // 지금 볼륨에서부터 내린다(1로 튀었다 내려가지 않게)
     try { incoming.volume = 0; } catch (_) {}
     // spare에 이 곡을 미리 버퍼링해 뒀으면(preloadNext) src를 다시 설정하지 않는다.
     // 다시 넣으면 버퍼가 버려져 미리 받은 의미가 사라진다.
@@ -1007,9 +1013,9 @@ function startPlayback(url, crossfade) {
     let t = 0;
     fadeTimer = setInterval(() => {
       t += FADE_STEP_MS;
-      const r = Math.min(1, t / CROSSFADE_MS);
+      const r = Math.min(1, t / fadeMs);
       try { incoming.volume = r; } catch (_) {}
-      try { outgoing.volume = 1 - r; } catch (_) {}
+      try { outgoing.volume = v0 * (1 - r); } catch (_) {}
       if (r >= 1) {
         clearFade();
         outgoing.pause();
@@ -1562,7 +1568,8 @@ async function playByLibIndex(i, opts = {}) {
     sendTokenToSW();   // <audio> 요청 전에 SW가 토큰을 갖고 있도록
     // 스트리밍 재생 — SW가 Authorization을 주입하므로 Drive URL을 직접 <audio>에.
     if (curObjectUrl) { URL.revokeObjectURL(curObjectUrl); curObjectUrl = null; }
-    startPlayback(driveUrl(track.id), opts.crossfade !== false);
+    // 곡 끝 자동 넘김은 긴 교차(설정), 사람이 넘기거나 고른 곡은 짧은 페이드
+    startPlayback(driveUrl(track.id), opts.fade != null ? opts.fade : (opts.crossfade === false ? 0 : MANUAL_FADE_MS));
     advancing = false;             // 새 곡이 붙었다 — 이제 다음 곡 끝에서 다시 넘길 수 있다
     // 메타/커버/가사 — 태그만 '딱 필요한 만큼' 받아 파싱(1MB 고정 아님).
     // 첫 소리를 먼저 — 소리가 나거나 4초가 지난 뒤에 받는다(제목은 목록에서 읽어 둔 값이 이미 떠 있다)
@@ -1664,16 +1671,17 @@ function nextTrack(auto) {
   if (repeat === "one" && auto) { audio.currentTime = 0; safePlay(audio); return; }
   // 사용자 지정 재생큐(다음에 재생/큐에 추가)를 가장 먼저 소비한다. 대기열 위치(qPos)는
   // 그대로 두므로, 재생큐가 비면 원래 목록·플레이리스트가 이어진다.
+  const fade = auto ? { fade: CROSSFADE_MS } : undefined;
   while (upNext.length) {
     const id = upNext.shift();
-    if (libIdx(id) >= 0) { saveUpNext(); reflectUpNext(); playId(id); return; }
+    if (libIdx(id) >= 0) { saveUpNext(); reflectUpNext(); playId(id, fade); return; }
   }
   saveUpNext(); reflectUpNext();
   if (!queue.length) { const first = queueFromView(curId); if (!first) return; }
   // 자동 넘김은 반복이 꺼져 있으면 끝에서 멈추고, 버튼(⏭)은 처음으로 돈다.
   const p = queueStep(qPos, +1, repeat === "all" || !auto);
   if (p < 0) return;
-  qPos = p; playId(queue[qOrder[p]]);
+  qPos = p; playId(queue[qOrder[p]], fade);
 }
 // 이전 곡: qOrder 한 칸 뒤 = 셔플이어도 '직전에 들은 곡'(예전엔 라이브러리 배열의 앞 곡).
 function prevTrack() {
@@ -3274,6 +3282,15 @@ async function main() {
     else autoSync();
   });
   window.addEventListener("online", autoSync);
+  // 앱을 닫으면(최근 앱에서 밀어 없앰·탭 닫기) 재생도 멈춘다. 브라우저가 페이지를 바로 없애지
+  // 않고 미디어를 붙잡고 있으면 앱이 꺼진 뒤에도 곡이 계속 나왔다. 화면만 내려간 경우
+  // (백그라운드 재생)는 pagehide 가 오지 않으므로 영향이 없다.
+  window.addEventListener("pagehide", (e) => {
+    if (e.persisted) return;   // 뒤로가기 캐시(복귀 가능)는 그대로
+    try { saveResume(true); } catch (_) {}
+    try { stopPlayback(); } catch (_) {}
+    try { spare.removeAttribute("src"); audio.removeAttribute("src"); audio.load(); } catch (_) {}
+  });
   window.addEventListener("online", () => { if (activeTab === "settings") renderSettings(); });
   window.addEventListener("offline", () => { if (activeTab === "settings") renderSettings(); });
   // 이전에 로그인한 적이 있으면 로그인 화면 없이 진입.

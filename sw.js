@@ -3,7 +3,7 @@
    · Drive 오디오(alt=media): <audio>가 직접 스트리밍. SW가 Authorization 헤더를
      주입하고 Range 요청을 그대로 전달(206) → 통째 다운로드 없이 즉시 재생/탐색.
    (스트리밍 인증 주입 기법은 Templum Sapientiae Mobile PWA에서 검증된 방식.) */
-const CACHE = "ta-music-v39";
+const CACHE = "ta-music-v40";
 const AUTH_CACHE = "ta-auth";   // Drive 토큰 보관(SW 재시작 후에도 읽기 위함)
 const COVER_CACHE = "ta-covers";   // 추출한 앨범 커버(재생 시 즉시 표시). 갱신 때 지우지 않는다.
 const SHELL = [
@@ -93,7 +93,9 @@ function authReq(req, tok) {
   if (req.headers.has("Authorization") || !tok) return req;
   const h = new Headers(req.headers);
   h.set("Authorization", "Bearer " + tok);
-  return new Request(req.url, { method: req.method, headers: h, mode: "cors", credentials: "omit", redirect: "follow" });
+  // signal: <audio> 가 이 요청을 버리면(곡을 넘김) Drive 다운로드도 같이 끊는다. 안 그러면 연타할
+  //   때마다 버린 곡들의 스트림이 뒤에서 계속 받아져, 새 곡과 대역을 다퉈 시작이 늦었다.
+  return new Request(req.url, { method: req.method, headers: h, mode: "cors", credentials: "omit", redirect: "follow", signal: req.signal });
 }
 
 self.addEventListener("fetch", (e) => {
