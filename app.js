@@ -4,7 +4,7 @@
 "use strict";
 
 /* ───────────────────── 유틸 ───────────────────── */
-const APP_VERSION = "v43";  // 화면에 표시 — 폰이 최신 코드인지 눈으로 확인용
+const APP_VERSION = "v44";  // 화면에 표시 — 폰이 최신 코드인지 눈으로 확인용
 const CROSSFADE_MS = 800;   // 곡 전환 시 교차 페이드 길이(데스크톱과 동일)
 const FADE_STEP_MS = 40;    // 페이드 갱신 간격
 // 사람이 넘길 때(⏭⏮·곡 누름)의 페이드. 예전엔 곡 끝 자동 넘김과 같은 0.8초 교차라, 넘긴 뒤에도
@@ -1983,6 +1983,7 @@ async function syncPlaylists() {
     noteSync(true, `시작 동기화 · 목록 ${playlists.length}개`);
   } catch (e) { noteSync(false, "", navigator.onLine ? e : "오프라인 — 폰에 저장된 목록만 사용"); }
   if (activeTab === "playlists") renderPlaylists();
+  refetchForMissing(false);
   prefetchPlaylistCovers();   // 각 플레이리스트 첫 곡 커버를 미리 받아 목록 탭이 즉시 채워지게
 }
 
@@ -2000,7 +2001,21 @@ async function prefetchPlaylistCovers() {
 }
 
 // 새로고침 버튼: 공용 파일(_playlists.json)만 다시 읽어 PC 변경을 즉시 반영.
-// 라이브러리는 다시 안 읽으므로 빠르다(rel 매핑은 이미 있음).
+// 라이브러리는 다시 안 읽으므로 빠르다(rel 매핑은 이미 있음). 단, 목록에 모르는 곡이 있으면
+// (PC 에서 새 곡을 받아 넣은 경우) 곡 목록도 뒤에서 다시 읽는다 — 예전엔 곡 탭의 ⟳ 를 따로 누르기
+// 전까지 새 곡이 전부 "라이브러리에 없음"으로 나왔다.
+let missSig = "", missAt = 0;
+function refetchForMissing(force) {
+  if (!navigator.onLine || !library.length) return false;
+  const miss = [...new Set(playlists.flatMap((p) => p.rel || []).filter((r) => !relToId.has(r)))];
+  if (!miss.length) { missSig = ""; return false; }
+  const sig = miss.sort().join("|");
+  // 다시 읽어도 여전히 없는 곡(지운 파일·업로드 중)이면 10분 동안은 되풀이하지 않는다. ⟳ 를 누르면 바로.
+  if (sig === missSig && Date.now() - missAt < (force ? 5000 : 600000)) return false;
+  missSig = sig; missAt = Date.now();
+  loadLibrary(true, { silent: true });   // 끝나면 syncPlaylists 가 목록 화면을 다시 그린다
+  return true;
+}
 let plRefreshing = false;
 async function refreshPlaylists(silent) {
   silent = silent === true;   // 클릭 핸들러로 붙으면 이벤트 객체가 들어온다
@@ -2017,7 +2032,8 @@ async function refreshPlaylists(silent) {
     if (activeTab === "playlists") renderPlaylists();
     const same = JSON.stringify(plItems()) === before;
     noteSync(true, same ? "변경 없음" : "PC 변경 반영");
-    if (!silent) toast(same ? "이미 최신입니다." : "PC 변경 내용을 불러왔어요.");
+    const more = refetchForMissing(!silent);
+    if (!silent) toast(more ? "새 곡을 찾는 중입니다 — 잠시 뒤 목록에 나타납니다." : same ? "이미 최신입니다." : "PC 변경 내용을 불러왔어요.");
   } catch (e) {
     noteSync(false, "", e);
     if (!silent) toast("동기화하지 못했습니다 — 설정 › PC 동기화에서 원인을 볼 수 있어요.");
@@ -2657,7 +2673,7 @@ function switchTab(tab) {
 const LIB_CACHE_VER = 2;
 // 검색용 임시 필드(_sk·_sn)는 저장하지 않는다 — 캐시가 두 배로 커진다
 function saveLibCache() {
-  try { LS.set("lib_cache", { v: LIB_CACHE_VER, tracks: library.map(({ _sk, _sn, ...t }) => t) }); } catch (_) {}
+  try { return LS.set("lib_cache", { v: LIB_CACHE_VER, tracks: library.map(({ _sk, _sn, ...t }) => t) }); } catch (_) {}
 }
 function readLibCache() {
   const c = LS.get("lib_cache", null);
@@ -2871,7 +2887,7 @@ async function loadLibrary(forceRefresh, opts = {}) {
     }
     const fresh = await listFolderAudio(rootIds, (n) => { if (!opts.silent) status.textContent = `불러오는 중… ${n}곡`; });
     const diff = replaceLibrary(fresh);
-    saveLibCache(); LS.set("lib_cache_at", Date.now());
+    if (saveLibCache()) LS.set("lib_cache_at", Date.now());   // 저장이 안 됐으면 다음 실행에서 다시 읽게
     applySearch();
     status.textContent = `${library.length}곡` + (missing.length ? ` · ⚠️ 못 찾은 폴더: ${missing.join(", ")}` : "");
     if (opts.silent && (diff.added || diff.gone)) toast(`곡 목록 갱신 — 추가 ${diff.added} · 삭제 ${diff.gone}`);
