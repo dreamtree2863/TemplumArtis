@@ -4,7 +4,7 @@
 "use strict";
 
 /* ───────────────────── 유틸 ───────────────────── */
-const APP_VERSION = "v42";  // 화면에 표시 — 폰이 최신 코드인지 눈으로 확인용
+const APP_VERSION = "v43";  // 화면에 표시 — 폰이 최신 코드인지 눈으로 확인용
 const CROSSFADE_MS = 800;   // 곡 전환 시 교차 페이드 길이(데스크톱과 동일)
 const FADE_STEP_MS = 40;    // 페이드 갱신 간격
 // 사람이 넘길 때(⏭⏮·곡 누름)의 페이드. 예전엔 곡 끝 자동 넘김과 같은 0.8초 교차라, 넘긴 뒤에도
@@ -998,6 +998,10 @@ function clearFade() { if (fadeTimer) { clearInterval(fadeTimer); fadeTimer = nu
 function startPlayback(url, fadeMs) {
   // ‼ 페이드 도중에 또 넘기면(연타) 물러나던 요소가 그 볼륨 그대로 계속 울렸다 — 먼저 멈춘다.
   if (fadeTimer) { clearFade(); try { spare.pause(); spare.volume = 1; } catch (_) {} }
+  // 미리 받아 둔 요소가 실제로 재생할 만큼 찼을 때만 쓴다. 앱이 뒤에 있을 때 덜 찬 요소(준비 1)를 틀면
+  // 소리가 나기 전에 시스템이 멈춰 버렸다(폰 진단 기록) → 그때는 바로 넘길 때처럼 새로 받는다.
+  const spareReady = spare.src === url && (document.visibilityState !== "hidden" || spare.readyState >= 3);
+  lastSwitch = spare.src === url ? `미리 받음(준비 ${spare.readyState})` : "새로 받음";
   const canCross = fadeMs > 0 && crossfadeOK && !audio.paused && audio.currentTime > 0
     && audio.src && audio.src !== url;
   if (canCross) {
@@ -1006,17 +1010,22 @@ function startPlayback(url, fadeMs) {
     try { incoming.volume = 0; } catch (_) {}
     // spare에 이 곡을 미리 버퍼링해 뒀으면(preloadNext) src를 다시 설정하지 않는다.
     // 다시 넣으면 버퍼가 버려져 미리 받은 의미가 사라진다.
-    if (incoming.src !== url) incoming.src = url;
-    try { incoming.currentTime = 0; } catch (_) {}
+    if (!spareReady) incoming.src = url;
+    // 이미 0초면 건드리지 않는다 — 탐색이 걸리면 받아 둔 준비 상태가 풀린다
+    try { if (incoming.currentTime > 0) incoming.currentTime = 0; } catch (_) {}
     audio = incoming; spare = outgoing;   // 새 요소를 '활성'으로 → 이벤트가 새 곡에 귀속
     safePlay(incoming);
-    let t = 0;
+    let t = 0; const fadeAt = Date.now();
     fadeTimer = setInterval(() => {
       t += FADE_STEP_MS;
       const r = Math.min(1, t / fadeMs);
       try { incoming.volume = r; } catch (_) {}
       try { outgoing.volume = v0 * (1 - r); } catch (_) {}
       if (r >= 1) {
+        // 앱이 뒤에 있으면 새 곡의 소리가 날 때까지 옛 곡을 음량 0 으로 붙들어 둔다(최대 20초).
+        // 먼저 멈추면 재생 중인 것이 없다고 보고 시스템이 새 곡까지 멈출 수 있다.
+        if (document.visibilityState === "hidden" && t < 20000 && Date.now() - fadeAt < 20000
+            && !(incoming.readyState >= 3 && incoming.currentTime > 0)) return;
         clearFade();
         outgoing.pause();
         try { outgoing.currentTime = 0; outgoing.volume = 1; } catch (_) {}
@@ -1024,13 +1033,13 @@ function startPlayback(url, fadeMs) {
         schedulePreloadNext();   // 이제 spare가 비었으니 다음 곡을 미리 버퍼
       }
     }, FADE_STEP_MS);
-  } else if (spare.src === url && audio.src !== url && !spare.error) {   // 미리 받다 실패한 요소는 쓰지 않는다
+  } else if (spareReady && audio.src !== url && !spare.error) {   // 미리 받다 실패한 요소는 쓰지 않는다
     // 다음 곡을 대기 요소에 미리 받아 뒀다 → 그 요소로 갈아탄다(버퍼 재사용 = 곡 사이 무음 없음).
     // 예전엔 대기 요소를 비우고 활성 요소에 처음부터 다시 받아, 크로스페이드를 끄면 곡마다 1~2초 끊겼다.
     const outgoing = audio;
     audio = spare; spare = outgoing;
     try { outgoing.pause(); outgoing.removeAttribute("src"); outgoing.load(); outgoing.volume = 1; } catch (_) {}
-    try { audio.volume = 1; audio.currentTime = 0; } catch (_) {}
+    try { audio.volume = 1; if (audio.currentTime > 0) audio.currentTime = 0; } catch (_) {}
     safePlay(audio);
     schedulePreloadNext();
   } else {
@@ -1076,6 +1085,27 @@ function releaseSession() {
   if (holdEl && !holdEl.paused) holdEl.pause();
 }
 // 곡이 끝나 멈춘 것이고 이어질 곡이 있는가 — 그때 자리를 놓으면 곡 사이에 알림이 사라진다.
+let userPause = false, lastSwitch = "", pauseRetry = { gen: -1, n: 0 };
+// 사용자가 멈춘 것(버튼·알림·타이머) — 시스템이 멈춘 것과 구분한다.
+function pauseByUser() { userPause = true; stopFade(); audio.pause(); releaseSession(); }
+// 페이드 중이면 끝내고 물러나던 요소를 비운다.
+function stopFade() {
+  if (!fadeTimer) return;
+  clearFade();
+  try { spare.pause(); spare.removeAttribute("src"); audio.volume = 1; } catch (_) {}
+}
+// 곡을 넘긴 뒤 첫 소리도 나기 전에 시스템이 멈춘 경우만 세 번까지 다시 튼다.
+// 이미 듣던 곡이 멈춘 것(전화·다른 앱·이어폰 뽑힘)은 되살리지 않는다.
+function recoverPause(el) {
+  if (userPause || !playStartAt || el.ended || el.src !== driveUrl(curId)) return false;
+  if (pauseRetry.gen !== playGen) pauseRetry = { gen: playGen, n: 0 };
+  const n = ++pauseRetry.n, gen = playGen;
+  playDiag("넘기다 멈춤", `${((performance.now() - playStartAt) / 1000).toFixed(1)}초에 시스템이 멈춤 · ${lastSwitch} · 준비 ${el.readyState} · 자리 ${holding() ? "유지" : "없음"} · ${n > 3 ? "포기" : "다시 틂 " + n}`);
+  if (n > 3) return false;
+  holdSession(); setPlayIcons("wait");
+  setTimeout(() => { if (gen === playGen && !userPause && audio.paused) safePlay(audio); }, n === 1 ? 0 : 700 * n);
+  return true;
+}
 function endedWithNext(el) {
   return el.ended && !sleepAfterTrack
     && (repeat === "one" || el.src !== driveUrl(curId) || peekNextIndex() >= 0);
@@ -1086,7 +1116,7 @@ function diagHidden(how) {
   const t0 = Date.now(), gen = playGen;
   setTimeout(() => {
     if (gen !== playGen) return;
-    playDiag("뒤에서 넘김", `${how} · ${((Date.now() - t0) / 1000).toFixed(1)}초 뒤 · 곡 ${audio.paused ? "멈춤" : "재생"} ${audio.currentTime.toFixed(1)}초 · 준비 ${audio.readyState} · 자리 ${holding() ? "유지" : "없음"}`);
+    playDiag("뒤에서 넘김", `${how} · ${lastSwitch} · ${((Date.now() - t0) / 1000).toFixed(1)}초 뒤 · 곡 ${audio.paused ? "멈춤" : "재생"} ${audio.currentTime.toFixed(1)}초 · 준비 ${audio.readyState} · 자리 ${holding() ? "유지" : "없음"}`);
   }, 3000);
 }
 const holding = () => !!holdEl && !holdEl.paused;
@@ -1139,7 +1169,7 @@ function startWatchdog() { if (!wdTimer) wdTimer = setInterval(watchdog, 1000); 
 // play() 거절 처리 — 자동재생 차단(NotAllowedError)이면 ▶ 로 되돌려 사용자가 누르게 한다.
 // AbortError(그새 src 가 바뀜)는 정상. 스트림 오류는 'error' 이벤트(onStreamError)가 맡는다.
 function safePlay(el) {
-  if (el === audio) holdSession();   // 소리가 날 때까지 자리를 지킨다(끝내 안 나면 60초 뒤 놓음)
+  if (el === audio) { userPause = false; holdSession(); }   // 소리가 날 때까지 자리를 지킨다(끝내 안 나면 60초 뒤 놓음)
   const p = el.play();
   if (p && p.catch) p.catch((e) => {
     if (e && e.name === "NotAllowedError" && el === audio) { setPlayIcons(false); playDiag("재생 거절", "브라우저가 자동재생을 막음 — ▶ 를 눌러야 함"); }
@@ -1462,12 +1492,12 @@ function sleepFire() {
 }
 // 부드럽게 볼륨을 줄이며 멈춘다(볼륨 조절 불가 기기는 즉시 정지).
 function fadeOutAndPause() {
-  if (!crossfadeOK) { audio.pause(); return; }
+  if (!crossfadeOK) { pauseByUser(); return; }
   let v = audio.volume;
   fadingOut = true;   // 슬립 타이머 페이드아웃 중엔 무음 감시가 볼륨을 되돌리지 않게
   const iv = setInterval(() => {
     v -= 0.05; try { audio.volume = Math.max(0, v); } catch (_) {}
-    if (v <= 0) { clearInterval(iv); audio.pause(); try { audio.volume = 1; } catch (_) {} fadingOut = false; }
+    if (v <= 0) { clearInterval(iv); pauseByUser(); try { audio.volume = 1; } catch (_) {} fadingOut = false; }
   }, 80);
 }
 function reflectSleep() {
@@ -1752,12 +1782,12 @@ function togglePlay() {
   }
   if (audio.paused) { resumeAudioGraph(); safePlay(audio); return; }
   // 페이드 도중 일시정지: 페이드를 즉시 끝내고(활성 요소만 남김) 멈춘다.
-  if (fadeTimer) { clearFade(); try { spare.pause(); spare.removeAttribute("src"); audio.volume = 1; } catch (_) {} }
-  audio.pause();
+  pauseByUser();
 }
 // 완전 정지(미디어 알림을 밀어 없앨 때 호출됨) — 재생 멈추고 잠금화면 세션 제거.
 function stopPlayback() {
   clearFade();
+  userPause = true;
   releaseSession();
   audio.pause();
   try { spare.pause(); spare.removeAttribute("src"); audio.volume = 1; } catch (_) {}
@@ -1782,7 +1812,7 @@ function updateMediaSession(title, artist, album, cover) {
   } catch (_) {}
   const set = (a, fn) => { try { navigator.mediaSession.setActionHandler(a, fn); } catch (_) {} };
   set("play", () => { if (!audio.src) togglePlay(); else { resumeAudioGraph(); safePlay(audio); } });
-  set("pause", () => audio.pause());
+  set("pause", pauseByUser);
   set("previoustrack", prevTrack);
   set("nexttrack", () => { nextTrack(false); diagHidden("알림 ⏭"); });
   set("stop", () => { playDiag("알림 정지", "시스템이 정지를 보냄"); stopPlayback(); });   // 미디어 알림을 밀어 없애면 재생 중단
@@ -3223,6 +3253,8 @@ function bindAudioEvents(el) {
   el.addEventListener("pause", function () {
     if (this !== audio) return;
     if (endedWithNext(this)) return;   // 곡이 끝나 다음 곡으로 가는 중 — '멈춤'으로 알리지 않는다
+    if (recoverPause(this)) return;
+    stopFade();
     setPlayIcons(false);
     if ("mediaSession" in navigator) navigator.mediaSession.playbackState = "paused";
     killReverbTail();    // 멈추면 울림 꼬리가 계속 울리지 않게 즉시 끊음
