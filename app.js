@@ -4,7 +4,7 @@
 "use strict";
 
 /* ───────────────────── 유틸 ───────────────────── */
-const APP_VERSION = "v44";  // 화면에 표시 — 폰이 최신 코드인지 눈으로 확인용
+const APP_VERSION = "v45";  // 화면에 표시 — 폰이 최신 코드인지 눈으로 확인용
 const CROSSFADE_MS = 800;   // 곡 전환 시 교차 페이드 길이(데스크톱과 동일)
 const FADE_STEP_MS = 40;    // 페이드 갱신 간격
 // 사람이 넘길 때(⏭⏮·곡 누름)의 페이드. 예전엔 곡 끝 자동 넘김과 같은 0.8초 교차라, 넘긴 뒤에도
@@ -85,7 +85,7 @@ let pendingCoverPl = null;   // 커버 사진 선택 중인 플레이리스트 i
 let pickerPlId = null;       // '곡 추가' 피커가 대상으로 하는 플레이리스트 id
 let activeTab = "library";
 let appEntered = false;
-let sortMode = LS.get("sort_mode", "title");   // title|artist|album|year|genre
+let sortMode = LS.get("sort_mode", "title");   // title|added|artist|album|year|genre
 let viewMode = "list";       // list|album
 let selectedAlbum = null;     // 앨범 상세로 열어본 앨범 키(null이면 앨범 그리드)
 let resumeTrackId = null, pendingSeek = null, resumeSaveT = 0;   // 이어듣기(마지막 곡·위치)
@@ -618,7 +618,7 @@ async function listFolderAudio(rootIds, onProgress) {
     do {
       const q = encodeURIComponent(`'${parent}' in parents and trashed=false`);
       const url = `https://www.googleapis.com/drive/v3/files?q=${q}` +
-        `&fields=nextPageToken,files(id,name,size,mimeType)&pageSize=1000&orderBy=name&spaces=drive` +
+        `&fields=nextPageToken,files(id,name,size,mimeType,createdTime)&pageSize=1000&orderBy=name&spaces=drive` +
         (pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : "");
       const data = await driveFetch(url, false);
       for (const f of data.files || []) {
@@ -628,7 +628,10 @@ async function listFolderAudio(rootIds, onProgress) {
         }
         if (isAudioFile(f) && !seen.has(f.id)) {
           seen.add(f.id);
-          out.push(toTrack(f, prefix + f.name));
+          const t = toTrack(f, prefix + f.name);
+          const at = Date.parse(f.createdTime || "");
+          if (at) t.added = Math.floor(at / 1000);   // 드라이브에 올린 때(초) — '최근 추가순'
+          out.push(t);
         }
       }
       pageToken = data.nextPageToken || "";
@@ -746,6 +749,9 @@ function sortKey(t) {
 // Collator 하나를 재사용 — localeCompare(…, "ko") 는 비교할 때마다 새로 만들어 2,200곡 정렬이 느렸다
 const collator = new Intl.Collator("ko", { numeric: true });
 function sortTracks(arr) {
+  // 최근 추가순: 새 곡이 위로. 추가한 때를 모르는 곡은 맨 뒤, 같은 때면 제목순.
+  if (sortMode === "added")
+    return arr.sort((a, b) => (b.added || 0) - (a.added || 0) || collator.compare(a.title || "", b.title || ""));
   return arr.sort((a, b) => collator.compare(sortKey(a), sortKey(b)) || collator.compare(a.title || "", b.title || ""));
 }
 // 검색 정규화: 소문자 + NFC + 공백/괄호/기호 제거. '여자친구 (GFRIEND)'가 '여자친구',
@@ -2982,6 +2988,9 @@ function bind() {
   sortSel.value = sortMode;
   sortSel.addEventListener("change", () => {
     sortMode = sortSel.value; LS.set("sort_mode", sortMode); applySearch();
+    // 옛 캐시에는 추가한 때가 없다 — 한 번 조용히 다시 훑어 채운다(읽어 둔 태그는 그대로 이어짐)
+    if (sortMode === "added" && library.length && !library.some((t) => t.added) && navigator.onLine)
+      loadLibrary(true);
   });
   $$(".vt-btn").forEach((b) => b.addEventListener("click", () => {
     viewMode = b.dataset.viewMode;
