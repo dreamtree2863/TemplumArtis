@@ -4,7 +4,7 @@
 "use strict";
 
 /* ───────────────────── 유틸 ───────────────────── */
-const APP_VERSION = "v40";  // 화면에 표시 — 폰이 최신 코드인지 눈으로 확인용
+const APP_VERSION = "v41";  // 화면에 표시 — 폰이 최신 코드인지 눈으로 확인용
 const CROSSFADE_MS = 800;   // 곡 전환 시 교차 페이드 길이(데스크톱과 동일)
 const FADE_STEP_MS = 40;    // 페이드 갱신 간격
 // 사람이 넘길 때(⏭⏮·곡 누름)의 페이드. 예전엔 곡 끝 자동 넘김과 같은 0.8초 교차라, 넘긴 뒤에도
@@ -1043,6 +1043,40 @@ function startPlayback(url, fadeMs) {
 }
 /* ── 소리 남 기다리기 · 재생 진단 · 무음 감시 ─────────────────────────── */
 let playStartAt = 0;
+/* ── 백그라운드 자리 지킴 ──
+   안드로이드 크롬은 '실제로 재생 중인 미디어'가 있는 동안만 미디어 알림과 백그라운드 실행을 유지한다.
+   ▶ 를 누르고 첫 소리가 나기 전(토큰·Drive 응답 대기)에 앱을 나가거나, 알림에서 ⏭ 를 눌러 옛 곡이
+   먼저 멈추면 그 사이 재생 중인 것이 하나도 없어 알림이 사라지고 새 곡도 못 이어졌다.
+   → 새 곡의 소리가 날 때까지 들리지 않는 로컬 소리(20Hz·-60dB)를 대신 틀어 둔다.
+   ‼ 5초 이하 소리는 크롬이 '효과음'으로 봐 알림을 안 띄운다 → 10초짜리를 반복한다. */
+const HOLD_OK = /Android/i.test(navigator.userAgent);
+const HOLD_MAX_MS = 60000;
+let holdEl = null, holdTimer = null;
+function makeHoldUrl() {
+  const rate = 8000, n = rate * 10, v = new DataView(new ArrayBuffer(44 + n * 2));
+  const str = (o, t) => { for (let i = 0; i < t.length; i++) v.setUint8(o + i, t.charCodeAt(i)); };
+  str(0, "RIFF"); v.setUint32(4, 36 + n * 2, true); str(8, "WAVEfmt "); v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, rate, true);
+  v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  str(36, "data"); v.setUint32(40, n * 2, true);
+  for (let i = 0; i < n; i++) v.setInt16(44 + i * 2, Math.round(33 * Math.sin(2 * Math.PI * 20 * i / rate)), true);
+  return URL.createObjectURL(new Blob([v.buffer], { type: "audio/wav" }));
+}
+function holdSession() {
+  if (!HOLD_OK) return;
+  clearTimeout(holdTimer); holdTimer = setTimeout(releaseSession, HOLD_MAX_MS);   // 끝내 못 틀어도 영원히 잡지 않는다
+  if (!holdEl) { holdEl = new Audio(makeHoldUrl()); holdEl.loop = true; }
+  if (holdEl.paused) holdEl.play().catch(() => {});
+  if ("mediaSession" in navigator) navigator.mediaSession.playbackState = "playing";
+}
+// delay: 새 곡이 미디어 세션에 등록될 틈을 두고 놓는다(바로 놓으면 다시 빈틈이 생긴다)
+function releaseSession(delay) {
+  clearTimeout(holdTimer); holdTimer = null;
+  if (!holdEl || holdEl.paused) return;
+  if (delay > 0) { holdTimer = setTimeout(releaseSession, delay); return; }
+  holdEl.pause();
+}
+const holding = () => !!holdEl && !holdEl.paused;
 // 지금 곡이 실제로 소리를 내기 시작하면(playing) 풀린다. 최대 maxMs. 그새 곡이 바뀌어도 풀린다.
 function whenAudible(gen, maxMs) {
   return new Promise((resolve) => {
@@ -1092,6 +1126,7 @@ function startWatchdog() { if (!wdTimer) wdTimer = setInterval(watchdog, 1000); 
 // play() 거절 처리 — 자동재생 차단(NotAllowedError)이면 ▶ 로 되돌려 사용자가 누르게 한다.
 // AbortError(그새 src 가 바뀜)는 정상. 스트림 오류는 'error' 이벤트(onStreamError)가 맡는다.
 function safePlay(el) {
+  if (el === audio) holdSession();   // 소리가 날 때까지 자리를 지킨다('playing' 에서 놓음)
   const p = el.play();
   if (p && p.catch) p.catch((e) => {
     if (e && e.name === "NotAllowedError" && el === audio) { setPlayIcons(false); playDiag("재생 거절", "브라우저가 자동재생을 막음 — ▶ 를 눌러야 함"); }
@@ -1100,6 +1135,7 @@ function safePlay(el) {
   return p;
 }
 function setPlayIcons(state) {   // true=재생 중, false=멈춤, "wait"=불러오는 중
+  if (state === false) releaseSession();
   const s = state === "wait" ? "…" : state ? "❚❚" : "▶";
   $("#mini-play").textContent = s; $("#btn-play").textContent = s;
 }
@@ -1505,6 +1541,7 @@ async function playByLibIndex(i, opts = {}) {
   // ‼ advancing(곡 끝 자동 넘김 중)은 여기서 풀지 않는다 — 토큰을 받는 동안(최대 수 초) 옛 곡의
   //   timeupdate·ended 가 다음 곡을 또 불러 여러 곡을 건너뛰었다. 새 곡이 실제로 붙은 뒤에 푼다.
   const gen = ++playGen;
+  holdSession();   // 터치 순간 바로 — 아래 토큰 대기 중에 앱을 나가도 끊기지 않게
   // 이어듣기: 복원된 그 곡을 시작할 때만 저장 위치로 시크한다. 다른 곡을 고르면 시크 취소.
   if (resumeTrackId) { if (!(library[i] && library[i].id === resumeTrackId)) pendingSeek = null; resumeTrackId = null; }
   curIndex = i;
@@ -1708,6 +1745,7 @@ function togglePlay() {
 // 완전 정지(미디어 알림을 밀어 없앨 때 호출됨) — 재생 멈추고 잠금화면 세션 제거.
 function stopPlayback() {
   clearFade();
+  releaseSession();
   audio.pause();
   try { spare.pause(); spare.removeAttribute("src"); audio.volume = 1; } catch (_) {}
   try { audio.currentTime = 0; } catch (_) {}
@@ -3184,6 +3222,7 @@ function bindAudioEvents(el) {
     if (this !== audio) return;
     setPlayIcons(true); errSkips = 0; errRetry.okAt = Date.now();
     wdStuckSince = 0; wdLastPos = this.currentTime;
+    if (this.src === driveUrl(curId)) releaseSession(1500);   // 옛 곡의 playing 이면 계속 지킨다
     if (playStartAt) {   // 누른 순간 → 첫 소리
       const ms = Math.round(performance.now() - playStartAt); playStartAt = 0;
       const lat = LS.get("play_lat", []); lat.unshift(ms); LS.set("play_lat", lat.slice(0, 20));
@@ -3259,12 +3298,12 @@ async function main() {
     let swReloaded = false;
     const hadController = !!navigator.serviceWorker.controller;
     const reloadIfIdle = () => {
-      if (swReloaded || !audio.paused) return false;
+      if (swReloaded || !audio.paused || holding()) return false;   // 곡을 붙이는 중에도 새로고침 금지
       swReloaded = true; saveResume(true); location.reload(); return true;
     };
     navigator.serviceWorker.addEventListener("controllerchange", () => {
       if (!hadController || swReloaded) return;
-      if (audio.paused && !audio.src) { reloadIfIdle(); return; }   // 아직 아무것도 안 듣는 중
+      if (audio.paused && !audio.src && !holding()) { reloadIfIdle(); return; }   // 아직 아무것도 안 듣는 중
       toast("새 버전이 준비됐습니다 — 음악을 멈추고 앱을 나가면 적용됩니다.");
       document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") reloadIfIdle(); });
       audio.addEventListener("pause", () => { if (document.visibilityState === "hidden") reloadIfIdle(); });
